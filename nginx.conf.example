@@ -1,0 +1,21 @@
+server {
+    listen 80;
+    server_name avsocial.app www.avsocial.app;
+
+    root /var/www/avsocial-website/dist;
+    index index.html;
+
+    location = /.well-known/assetlinks.json {
+        default_type application/json;
+        try_files $uri =404;
+    }
+
+    location /assets/ {
+        expires 1y;
+        add_header Cache-Control "public, immutable";
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}
