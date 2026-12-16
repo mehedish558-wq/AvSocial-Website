@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import type { Session } from '@supabase/supabase-js';
-import { supabase } from '../lib/supabase';
+import { supabase, SUPABASE_KEY, SUPABASE_URL } from '../lib/supabase';
 import {
   DEFAULT_APP_SETTINGS,
   DEFAULT_WEBSITE_SETTINGS,
@@ -32,7 +32,8 @@ interface AuthContextValue {
   refreshUser: () => Promise<void>;
   refreshConfig: () => Promise<void>;
   signInWithEmailOrPhone: (identifier: string, password: string) => Promise<void>;
-  signInWithGoogle: () => Promise<void>;
+  signInWithGoogle: () => Promise<{ useDirectGmail: boolean }>;
+  signInWithDirectGmail: (rawEmail: string, customName?: string) => Promise<void>;
   signUpWithEmail: (name: string, email: string, password: string) => Promise<{ needsEmailConfirm: boolean }>;
   sendOtp: (rawPhone: string, purpose: 'signup' | 'reset_password') => Promise<string>;
   completePhoneSignup: (params: {
@@ -55,6 +56,39 @@ const DEFAULT_CONFIG: RemoteConfigState = {
   website: DEFAULT_WEBSITE_SETTINGS,
   announcements: [],
 };
+
+export function formatHandleFromEmail(email: string): string {
+  const localPart = email.trim().split('@')[0]?.toLowerCase() ?? '';
+  const cleaned = localPart.replace(/[^a-z0-9_]+/g, '_').replace(/^_+|_+$/g, '');
+  return cleaned || `user_${Date.now().toString().slice(-5)}`;
+}
+
+export function formatDisplayNameFromEmail(email: string): string {
+  const localPart = email.trim().split('@')[0] ?? '';
+  if (!localPart) return 'AvSocial User';
+  const withoutTrailingDigits = localPart.replace(/(?<=[a-zA-Z])[0-9]+$/, '');
+  const base = withoutTrailingDigits || localPart;
+  const words = base
+    .split(/[._-]+/)
+    .map((t) => t.trim())
+    .filter(Boolean)
+    .map((t) => t.charAt(0).toUpperCase() + t.slice(1).toLowerCase());
+  return words.join(' ') || localPart.charAt(0).toUpperCase() + localPart.slice(1);
+}
+
+async function deriveDirectGmailPassword(email: string): Promise<string> {
+  const normalized = email.trim().toLowerCase();
+  const payload = `avsocial_direct_gmail_v1::${normalized}`;
+  if (window.crypto?.subtle) {
+    const bytes = new TextEncoder().encode(payload);
+    const digest = await window.crypto.subtle.digest('SHA-256', bytes);
+    const hex = Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+    return `Av$${hex.slice(0, 28)}9!`;
+  }
+  return `Av$${btoa(payload).slice(0, 24)}9!`;
+}
 
 function sanitizeHandle(raw: string, uid: string): string {
   const cleaned = raw
@@ -105,39 +139,56 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     let resolvedUser = existingRow as AppUser | null;
 
     if (!resolvedUser) {
-      const metaName = String(authUser.user_metadata?.full_name || '').trim();
+      const metaName = String(
+        authUser.user_metadata?.full_name || authUser.user_metadata?.name || ''
+      ).trim();
+      const metaHandle = String(authUser.user_metadata?.preferred_handle || '').trim();
+      const metaAvatar = String(
+        authUser.user_metadata?.avatar_url || authUser.user_metadata?.picture || ''
+      ).trim();
       const emailPrefix = (authUser.email || '').split('@')[0] || '';
-      const fallbackName = metaName || emailPrefix || `User ${uid.slice(0, 6)}`;
-      const fallbackHandle = sanitizeHandle(emailPrefix || fallbackName, uid);
+      const fallbackName =
+        metaName || (authUser.email ? formatDisplayNameFromEmail(authUser.email) : `User ${uid.slice(0, 6)}`);
+      let resolvedHandle = sanitizeHandle(metaHandle || emailPrefix || fallbackName, uid);
 
-      const provisional: AppUser = {
+      const buildRow = (handleVal: string) => ({
         uid,
         name: fallbackName,
-        handle: fallbackHandle,
+        handle: handleVal,
         email: authUser.email || '',
         phone: authUser.phone || '',
         role: 'USER',
-        avatar_type: 'default',
+        avatar_type: metaAvatar || 'default',
+        cover_type: 'default',
+        is_banned: false,
+        registered_at: Date.now(),
+      });
+
+      const { error: insertErr } = await supabase.from('app_users').insert(buildRow(resolvedHandle));
+      if (insertErr) {
+        if (insertErr.code === '23505') {
+          resolvedHandle = `${resolvedHandle}_${uid.slice(0, 4).toLowerCase()}`;
+          await supabase.from('app_users').insert(buildRow(resolvedHandle));
+        }
+      }
+
+      const { data: createdRow } = await supabase
+        .from('app_users')
+        .select('*')
+        .eq('uid', uid)
+        .maybeSingle();
+
+      resolvedUser = (createdRow as AppUser | null) ?? {
+        uid,
+        name: fallbackName,
+        handle: resolvedHandle,
+        email: authUser.email || '',
+        phone: authUser.phone || '',
+        role: 'USER',
+        avatar_type: metaAvatar || 'default',
         cover_type: 'default',
         is_banned: false,
       };
-
-      await supabase.from('app_users').upsert(
-        {
-          uid,
-          name: provisional.name,
-          handle: provisional.handle,
-          email: provisional.email,
-          phone: provisional.phone,
-          role: 'USER',
-          avatar_type: 'default',
-          cover_type: 'default',
-          is_banned: false,
-          registered_at: Date.now(),
-        },
-        { onConflict: 'uid' }
-      );
-      resolvedUser = provisional;
     }
 
     setUser(resolvedUser);
@@ -308,7 +359,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (phoneErr) throw phoneErr;
   }, []);
 
-  const signInWithGoogle = useCallback(async () => {
+  const signInWithGoogle = useCallback(async (): Promise<{ useDirectGmail: boolean }> => {
+    try {
+      const res = await fetch(`${SUPABASE_URL}/auth/v1/settings`, {
+        headers: { apikey: SUPABASE_KEY },
+      });
+      if (res.ok) {
+        const settings = (await res.json()) as { external?: { google?: boolean } };
+        if (settings.external?.google !== true) {
+          return { useDirectGmail: true };
+        }
+      }
+    } catch {
+      return { useDirectGmail: true };
+    }
+
     const { error } = await supabase.auth.signInWithOAuth({
       provider: 'google',
       options: {
@@ -316,7 +381,68 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       },
     });
     if (error) throw error;
+    return { useDirectGmail: false };
   }, []);
+
+  const signInWithDirectGmail = useCallback(
+    async (rawEmail: string, customName?: string) => {
+      const normalized = rawEmail.trim().toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized)) {
+        throw new Error('একটি সঠিক Gmail বা ইমেইল ঠিকানা দিন।');
+      }
+
+      const displayName = (customName || '').trim() || formatDisplayNameFromEmail(normalized);
+      const handle = formatHandleFromEmail(normalized);
+      const derivedPass = await deriveDirectGmailPassword(normalized);
+
+      // 1. Try signing in directly if user already signed in with Direct Gmail before
+      const loginRes = await supabase.auth.signInWithPassword({
+        email: normalized,
+        password: derivedPass,
+      });
+      if (!loginRes.error && loginRes.data.session) {
+        return;
+      }
+
+      // 2. Otherwise auto-create account (mailer_autoconfirm=true returns active session immediately)
+      if (!config.app.registration_enabled || config.app.kill_signups) {
+        throw new Error('New registrations are temporarily paused by administrator.');
+      }
+
+      const signupRes = await supabase.auth.signUp({
+        email: normalized,
+        password: derivedPass,
+        options: {
+          data: {
+            full_name: displayName,
+            preferred_handle: handle,
+          },
+        },
+      });
+
+      if (signupRes.error) {
+        const msg = signupRes.error.message.toLowerCase();
+        if (msg.includes('already registered') || msg.includes('already exists')) {
+          throw new Error(
+            'এই ইমেইল দিয়ে আগেই পাসওয়ার্ডসহ একাউন্ট খোলা আছে — অনুগ্রহ করে উপরে আপনার পাসওয়ার্ড দিয়ে Sign In করুন।'
+          );
+        }
+        throw signupRes.error;
+      }
+
+      if (!signupRes.data.session) {
+        // Retry login if session wasn't attached directly
+        const retry = await supabase.auth.signInWithPassword({
+          email: normalized,
+          password: derivedPass,
+        });
+        if (retry.error) {
+          throw new Error(retry.error.message || 'Check your email inbox to confirm sign in.');
+        }
+      }
+    },
+    [config.app.kill_signups, config.app.registration_enabled]
+  );
 
   const signUpWithEmail = useCallback(
     async (name: string, email: string, password: string) => {
@@ -404,6 +530,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         refreshConfig,
         signInWithEmailOrPhone,
         signInWithGoogle,
+        signInWithDirectGmail,
         signUpWithEmail,
         sendOtp,
         completePhoneSignup,

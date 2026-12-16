@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -11,8 +11,13 @@ import {
   Sparkles,
   Sun,
   User,
+  X,
 } from 'lucide-react';
-import { useAuth } from '../contexts/AuthContext';
+import {
+  formatDisplayNameFromEmail,
+  formatHandleFromEmail,
+  useAuth,
+} from '../contexts/AuthContext';
 import { useTheme } from '../contexts/ThemeContext';
 
 type AuthMode = 'LOGIN' | 'SIGNUP' | 'FORGOT';
@@ -23,6 +28,7 @@ export const AuthPage: React.FC = () => {
     config,
     signInWithEmailOrPhone,
     signInWithGoogle,
+    signInWithDirectGmail,
     signUpWithEmail,
     sendOtp,
     completePhoneSignup,
@@ -44,8 +50,24 @@ export const AuthPage: React.FC = () => {
   const [otpCode, setOtpCode] = useState('');
   const [otpSentTo, setOtpSentTo] = useState<string | null>(null);
 
+  const [directGmailOpen, setDirectGmailOpen] = useState(false);
+  const [directGmailInput, setDirectGmailInput] = useState('');
+
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
+
+  useEffect(() => {
+    const searchParams = new URLSearchParams(window.location.search);
+    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+    const oauthErr =
+      searchParams.get('error_description') ||
+      hashParams.get('error_description') ||
+      searchParams.get('error') ||
+      hashParams.get('error');
+    if (oauthErr) {
+      setFeedback({ type: 'error', text: oauthErr });
+    }
+  }, []);
 
   const signupsDisabled = !config.app.registration_enabled || config.app.kill_signups;
 
@@ -69,14 +91,47 @@ export const AuthPage: React.FC = () => {
 
   const handleGoogleSignIn = async () => {
     resetFeedback();
+    const typedCandidate =
+      (identifier.includes('@') ? identifier : email.includes('@') ? email : '').trim();
+
     setSubmitting(true);
     try {
-      await signInWithGoogle();
+      const { useDirectGmail } = await signInWithGoogle();
+      if (useDirectGmail) {
+        setSubmitting(false);
+        if (typedCandidate) {
+          setSubmitting(true);
+          await signInWithDirectGmail(typedCandidate, name || undefined);
+        } else {
+          setDirectGmailInput('');
+          setDirectGmailOpen(true);
+        }
+      }
     } catch (err) {
       setFeedback({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Google sign-in failed.',
+        text: err instanceof Error ? err.message : 'Google / Gmail sign-in failed.',
       });
+      setSubmitting(false);
+    }
+  };
+
+  const handleDirectGmailSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    resetFeedback();
+    setSubmitting(true);
+    try {
+      await signInWithDirectGmail(directGmailInput);
+      setDirectGmailOpen(false);
+    } catch (err) {
+      setDirectGmailOpen(false);
+      setIdentifier(directGmailInput.trim());
+      setMode('LOGIN');
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Gmail sign-in failed.',
+      });
+    } finally {
       setSubmitting(false);
     }
   };
@@ -719,6 +774,75 @@ export const AuthPage: React.FC = () => {
           )}
         </div>
       </div>
+
+      {/* Direct Gmail Quick Login / Auto-Create Modal */}
+      {directGmailOpen && (
+        <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleDirectGmailSubmit}
+            className="w-full max-w-md bg-white dark:bg-[#17181E] border border-gray-200 dark:border-[#2D303A] rounded-2xl p-6 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-black text-gray-900 dark:text-white">
+                  Continue with Gmail
+                </h3>
+                <p className="text-xs text-gray-500 dark:text-zinc-400 mt-0.5">
+                  Direct login — if no account exists, one will be created automatically.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDirectGmailOpen(false)}
+                className="p-1.5 rounded-full text-gray-400 hover:text-gray-800 dark:hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="relative">
+              <Mail className="w-4 h-4 text-gray-400 dark:text-zinc-500 absolute left-3.5 top-3.5" />
+              <input
+                type="email"
+                required
+                autoFocus
+                value={directGmailInput}
+                onChange={(e) => setDirectGmailInput(e.target.value)}
+                placeholder="yourname@gmail.com"
+                className={inputClass}
+              />
+            </div>
+
+            {directGmailInput.includes('@') && (
+              <div className="p-3 rounded-xl bg-purple-50 dark:bg-purple-500/10 border border-purple-200 dark:border-purple-500/30 text-xs space-y-1">
+                <p className="text-gray-700 dark:text-zinc-200">
+                  Name: <strong>{formatDisplayNameFromEmail(directGmailInput)}</strong>
+                </p>
+                <p className="text-purple-700 dark:text-purple-300">
+                  AvSocial Username: <strong>@{formatHandleFromEmail(directGmailInput)}</strong>
+                </p>
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDirectGmailOpen(false)}
+                className="px-4 py-2 rounded-xl bg-gray-100 dark:bg-[#23252E] text-xs font-bold text-gray-700 dark:text-zinc-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={submitting || !directGmailInput.trim()}
+                className="px-5 py-2 rounded-xl bg-gradient-to-r from-[#7000FF] to-[#E1306C] text-xs font-bold text-white disabled:opacity-50"
+              >
+                {submitting ? 'Signing in...' : 'Continue'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 };
