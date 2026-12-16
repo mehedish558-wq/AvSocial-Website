@@ -3,7 +3,7 @@
 ## 1. Environment Variables
 Set these environment variables in your hosting provider (or `.env.local` for local preview):
 - `VITE_SUPABASE_URL` — Supabase project URL
-- `VITE_SUPABASE_ANON_KEY` — Supabase anon/publishable key
+- `VITE_SUPABASE_KEY` — Supabase anon/publishable key (`VITE_SUPABASE_ANON_KEY` also works)
 
 ## 2. Build Command & Output
 ```bash
